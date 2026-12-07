@@ -109,7 +109,7 @@ def compile_gateway(document):
     for item in _items(raw["hosts"], 1, MAX_HOSTS):
         host = _exact(item, HOST_KEYS)
         name = _text(host["name"], 253)
-        if HOST.match(name) is None:
+        if HOST.match(name) is None or name in names:
             _fail()
         names.append(name)
         tenants = []
@@ -156,15 +156,19 @@ def resolve_sni(compiled, sni):
     """Select the virtual host for an explicit or absent SNI value."""
     if compiled.get("state") != "compiled":
         return compiled
-    label = sni.lower() if isinstance(sni, str) else sni
     chosen = None
-    for host in compiled["hosts"]:
-        if label is not None and label.startswith(host["name"]):
-            chosen = host
-            break
-    if chosen is None and label is None:
+    if sni is None:
         for host in compiled["hosts"]:
             if host["name"] == compiled["default_host"]:
+                chosen = host
+                break
+        if chosen is None:
+            return _skip("sni", "unknown_name")
+        if chosen["require_sni"]:
+            return _skip("sni", "sni_required")
+    else:
+        for host in compiled["hosts"]:
+            if sni == host["name"]:
                 chosen = host
                 break
     if chosen is None:
@@ -204,11 +208,11 @@ def match_cert(resolved, cert, now):
         _fail()
     stamp = _int(now, 0, 10 ** 9)
     host = resolved["vhost"]
-    if host["name"].split(".")[0] not in [entry.split(".")[0] for entry in names]:
+    if host["name"] not in names:
         return _skip("cert", "name")
     if stamp < item["not_before"]:
         return _skip("cert", "validity")
-    if stamp >= item["not_after"]:
+    if stamp > item["not_after"]:
         return _skip("cert", "validity")
     state = dict(resolved)
     state.update(
@@ -230,7 +234,7 @@ def bind_tenant(certed, tenant):
     text = _text(tenant, 16)
     if TENANT.match(text) is None:
         _fail()
-    if text not in [entry for host in certed["hosts"] for entry in host["tenants"]]:
+    if text not in certed["vhost"]["tenants"]:
         return _skip("tenant", "tenant")
     state = dict(certed)
     state.update(
@@ -250,12 +254,12 @@ def check_protocol(bound, version, alpn):
         return bound
     offered = _text(version, 4)
     _version(offered)
-    if bound["explicit"] and _version(offered) < _version(bound["min_version"]):
+    if _version(offered) < _version(bound["min_version"]):
         return _skip("protocol", "version")
     label = _text(alpn, 8)
     if label not in ALPNS:
         _fail()
-    if label not in [entry for host in bound["hosts"] for entry in host["alpn"]]:
+    if label not in bound["vhost"]["alpn"]:
         return _skip("protocol", "alpn")
     state = dict(bound)
     state.update(
@@ -274,7 +278,7 @@ def route(negotiated):
     """Emit the backend for the selected host only."""
     if negotiated.get("state") != "negotiated":
         return negotiated
-    host = negotiated["hosts"][0]
+    host = negotiated["vhost"]
     material = "{}|{}|{}".format(host["name"], host["backend"], negotiated["tenant"])
     digest = hashlib.sha256(material.encode("ascii")).hexdigest()[:24]
     return {
